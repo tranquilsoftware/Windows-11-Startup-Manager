@@ -230,6 +230,11 @@ class LocationHandler(ABC):
     @abstractmethod
     def disable(self, entry: StartupEntry) -> bool:
         pass
+    
+    @abstractmethod
+    def delete(self, entry: StartupEntry) -> bool:
+        """Permanently delete the startup entry"""
+        pass
 
 
 class RegistryHandler(LocationHandler):
@@ -239,6 +244,46 @@ class RegistryHandler(LocationHandler):
         self.location = location
         self.root_key, self.subkey = REGISTRY_PATHS[location]
         self.is_approved_key = "StartupApproved" in self.subkey
+        
+        # Map Run locations to their corresponding StartupApproved locations
+        self._approved_mapping = {
+            StartupLocation.HKCU_RUN: (winreg.HKEY_CURRENT_USER, 
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"),
+            StartupLocation.HKLM_RUN: (winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"),
+            StartupLocation.HKLM_RUN32: (winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32"),
+        }
+    
+    def _check_startup_approved_state(self, entry_name: str) -> Optional[bool]:
+        """
+        Check if an entry is enabled/disabled via StartupApproved registry.
+        Returns: True=enabled, False=disabled, None=no entry found
+        
+        This is the official Windows mechanism - how Task Manager tracks state.
+        Binary format: First byte 0x02 or 0x03 = disabled, other values = enabled
+        """
+        if self.location not in self._approved_mapping:
+            return None
+        
+        root_key, subkey = self._approved_mapping[self.location]
+        
+        try:
+            key = winreg.OpenKey(root_key, subkey, 0, winreg.KEY_READ)
+            try:
+                value, _ = winreg.QueryValueEx(key, entry_name)
+                winreg.CloseKey(key)
+                
+                # Check binary data - byte 0 indicates state
+                if isinstance(value, bytes) and len(value) >= 1:
+                    # 0x02 = disabled by user, 0x03 = disabled (another variant)
+                    return value[0] not in (0x02, 0x03)
+                return True
+            except FileNotFoundError:
+                winreg.CloseKey(key)
+                return None  # No entry = not tracked in StartupApproved
+        except (FileNotFoundError, PermissionError):
+            return None
     
     def scan(self) -> List[StartupEntry]:
         entries = []
@@ -250,11 +295,23 @@ class RegistryHandler(LocationHandler):
                     name, value, _ = winreg.EnumValue(key, i)
                     
                     if self.is_approved_key:
+                        # This IS a StartupApproved key - read state directly
                         enabled = self._is_approved_enabled(value)
                         command = "(State data)"
                     else:
-                        enabled = True
                         command = str(value)
+                        
+                        # Method 1: Check if disabled via _disabled_ prefix (our mechanism)
+                        if name.startswith("_disabled_"):
+                            enabled = False
+                        else:
+                            # Method 2: Cross-reference with StartupApproved (Windows mechanism)
+                            approved_state = self._check_startup_approved_state(name)
+                            if approved_state is not None:
+                                enabled = approved_state
+                            else:
+                                # No StartupApproved entry = assume enabled
+                                enabled = True
                     
                     suspicious = self._is_suspicious(command)
                     
@@ -278,26 +335,37 @@ class RegistryHandler(LocationHandler):
         return entries
     
     def enable(self, entry: StartupEntry) -> bool:
+        """Enable a startup entry using the Windows StartupApproved mechanism"""
         if self.is_approved_key:
             return self._set_approved_state(entry.reg_value_name, enabled=True)
-        return True
+        
+        # For Run keys, set the StartupApproved state
+        return self._set_startup_approved(entry.reg_value_name, enabled=True)
     
     def disable(self, entry: StartupEntry) -> bool:
+        """Disable a startup entry using the Windows StartupApproved mechanism"""
         if self.is_approved_key:
             return self._set_approved_state(entry.reg_value_name, enabled=False)
-        return self._rename_to_disabled(entry.reg_value_name)
+        
+        # For Run keys, set the StartupApproved state
+        return self._set_startup_approved(entry.reg_value_name, enabled=False)
     
     def _is_approved_enabled(self, binary_data: bytes) -> bool:
-        if len(binary_data) >= 4:
-            return binary_data[0] != 0x02
+        """Check if binary data indicates enabled state"""
+        if len(binary_data) >= 1:
+            # 0x02 = disabled by user, 0x03 = disabled (another variant)
+            return binary_data[0] not in (0x02, 0x03)
         return True
     
     def _set_approved_state(self, name: str, enabled: bool) -> bool:
+        """Set state directly on a StartupApproved key entry"""
         try:
             key = winreg.OpenKey(self.root_key, self.subkey, 0,
                                winreg.KEY_READ | winreg.KEY_WRITE)
             current_value, _ = winreg.QueryValueEx(key, name)
             new_value = bytearray(current_value)
+            # 0x02 = disabled, 0x00 or 0x06 = enabled
+            new_value[0] = 0x02 if not enabled else 0x02 if current_value[0] == 0x02 else 0x00
             new_value[0] = 0x00 if enabled else 0x02
             winreg.SetValueEx(key, name, 0, winreg.REG_BINARY, bytes(new_value))
             winreg.CloseKey(key)
@@ -305,15 +373,79 @@ class RegistryHandler(LocationHandler):
         except Exception:
             return False
     
-    def _rename_to_disabled(self, name: str) -> bool:
+    def _set_startup_approved(self, name: str, enabled: bool) -> bool:
+        """
+        Set enabled/disabled state via StartupApproved registry.
+        This is the PROPER way to disable startup items - same as Task Manager.
+        
+        The binary format is 12 bytes:
+        - Byte 0: 0x02 = disabled, 0x00/0x06 = enabled  
+        - Bytes 1-3: padding (0x00)
+        - Bytes 4-11: FILETIME timestamp (when it was disabled/enabled)
+        """
+        if self.location not in self._approved_mapping:
+            # No StartupApproved key for this location - can't properly disable
+            return False
+        
+        root_key, subkey = self._approved_mapping[self.location]
+        
         try:
+            # Try to open existing key, create if needed
+            try:
+                key = winreg.OpenKey(root_key, subkey, 0,
+                                   winreg.KEY_READ | winreg.KEY_WRITE)
+            except FileNotFoundError:
+                key = winreg.CreateKey(root_key, subkey)
+            
+            # Try to read existing value
+            try:
+                current_value, _ = winreg.QueryValueEx(key, name)
+                new_value = bytearray(current_value)
+            except FileNotFoundError:
+                # Create new 12-byte value with current timestamp
+                import time
+                # Windows FILETIME: 100-nanosecond intervals since Jan 1, 1601
+                # Python time: seconds since Jan 1, 1970
+                # Difference: 11644473600 seconds
+                filetime = int((time.time() + 11644473600) * 10000000)
+                new_value = bytearray(12)
+                # Store FILETIME in bytes 4-11 (little-endian)
+                for i in range(8):
+                    new_value[4 + i] = (filetime >> (i * 8)) & 0xFF
+            
+            # Set the enabled/disabled byte
+            new_value[0] = 0x00 if enabled else 0x02
+            
+            winreg.SetValueEx(key, name, 0, winreg.REG_BINARY, bytes(new_value))
+            winreg.CloseKey(key)
+            return True
+            
+        except Exception as e:
+            return False
+    
+    def delete(self, entry: StartupEntry) -> bool:
+        """Permanently delete a registry startup entry"""
+        try:
+            # Delete from the Run key
             key = winreg.OpenKey(self.root_key, self.subkey, 0,
                                winreg.KEY_READ | winreg.KEY_WRITE)
-            value, vtype = winreg.QueryValueEx(key, name)
-            new_name = f"_disabled_{name}"
-            winreg.SetValueEx(key, new_name, 0, vtype, value)
-            winreg.DeleteValue(key, name)
+            winreg.DeleteValue(key, entry.reg_value_name)
             winreg.CloseKey(key)
+            
+            # Also delete from StartupApproved if it exists
+            if self.location in self._approved_mapping:
+                root_key, subkey = self._approved_mapping[self.location]
+                try:
+                    approved_key = winreg.OpenKey(root_key, subkey, 0,
+                                                 winreg.KEY_READ | winreg.KEY_WRITE)
+                    try:
+                        winreg.DeleteValue(approved_key, entry.reg_value_name)
+                    except FileNotFoundError:
+                        pass  # No approved entry to delete
+                    winreg.CloseKey(approved_key)
+                except (FileNotFoundError, PermissionError):
+                    pass
+            
             return True
         except Exception:
             return False
@@ -375,6 +507,16 @@ class FolderHandler(LocationHandler):
             except Exception:
                 return False
         return True
+    
+    def delete(self, entry: StartupEntry) -> bool:
+        """Permanently delete a startup folder entry"""
+        if entry.file_path and entry.file_path.exists():
+            try:
+                entry.file_path.unlink()
+                return True
+            except Exception:
+                return False
+        return False
 
 
 # ============================================================================
@@ -635,11 +777,13 @@ def main():
         display_entries_table(entries)
         
         # Main menu
+        disabled_count = sum(1 for e in entries if not e.enabled)
         action = questionary.select(
             "What would you like to do?",
             choices=[
                 "🔧 Modify startup items (enable/disable)",
-                "🔄 Rescan",
+                f"�️  Delete startup items ({disabled_count} disabled)",
+                "�🔄 Rescan",
                 "⚠️  Show only suspicious items",
                 "🚪 Exit"
             ]
@@ -661,6 +805,84 @@ def main():
                 input("\nPress Enter to continue...")
             else:
                 console.print("\n[green]No suspicious items found![/green]")
+                input("Press Enter to continue...")
+        
+        elif "Delete" in action:
+            # Show delete selection - default to showing disabled items first
+            disabled_entries = [e for e in entries if not e.enabled]
+            enabled_entries = [e for e in entries if e.enabled]
+            all_for_delete = disabled_entries + enabled_entries
+            
+            if not all_for_delete:
+                console.print("\n[yellow]No entries to delete[/yellow]")
+                input("Press Enter to continue...")
+                continue
+            
+            # Instructions
+            console.print(Panel.fit(
+                "[bold red]⚠️  DELETE STARTUP ITEMS[/bold red]\n"
+                "[yellow]WARNING: This permanently removes entries![/yellow]\n\n"
+                "• Disabled items shown first for easy cleanup\n"
+                "• Use [cyan]↑↓[/cyan] to navigate, [cyan]Space[/cyan] to select\n"
+                "• Press [cyan]Enter[/cyan] to confirm selection",
+                border_style="red"
+            ))
+            console.print()
+            
+            # Build choices with disabled first
+            choices = []
+            if disabled_entries:
+                choices.append(Separator("═══ DISABLED (safe to delete) ═══"))
+                for entry in disabled_entries:
+                    label = f"[OFF] {entry.name:35s} - {entry.command[:40]}..."
+                    choices.append(Choice(title=label, value=entry, checked=False))
+            
+            if enabled_entries:
+                choices.append(Separator())
+                choices.append(Separator("═══ ENABLED (use caution!) ═══"))
+                for entry in enabled_entries:
+                    label = f"[ON]  {entry.name:35s} - {entry.command[:40]}..."
+                    choices.append(Choice(title=label, value=entry, checked=False))
+            
+            to_delete = questionary.checkbox(
+                "Select items to DELETE permanently:",
+                choices=choices,
+                style=questionary.Style([
+                    ('checkbox-selected', 'fg:red bold'),
+                    ('checkbox', 'fg:white'),
+                    ('pointer', 'fg:yellow bold'),
+                    ('separator', 'fg:yellow'),
+                ])
+            ).ask()
+            
+            if to_delete:
+                console.print()
+                console.print(Panel.fit(
+                    f"[bold red]⚠️  About to DELETE {len(to_delete)} items permanently![/bold red]",
+                    border_style="red"
+                ))
+                
+                for entry in to_delete[:10]:
+                    console.print(f"  [red]DELETE[/red] {entry.name}")
+                if len(to_delete) > 10:
+                    console.print(f"  [dim]... and {len(to_delete)-10} more[/dim]")
+                
+                console.print()
+                if questionary.confirm("Are you SURE? This cannot be undone!", default=False).ask():
+                    success = 0
+                    with console.status("[bold red]Deleting entries...", spinner="dots"):
+                        for entry in to_delete:
+                            handler = scanner.get_handler(entry)
+                            if handler and handler.delete(entry):
+                                success += 1
+                    
+                    console.print(f"\n[bold green]✓ Deleted {success}/{len(to_delete)} entries[/bold green]")
+                    input("Press Enter to continue...")
+                else:
+                    console.print("[yellow]Deletion cancelled[/yellow]")
+                    input("Press Enter to continue...")
+            else:
+                console.print("[dim]No items selected[/dim]")
                 input("Press Enter to continue...")
         
         elif "Modify" in action:
